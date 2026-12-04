@@ -2,6 +2,10 @@
 
 package dz.souq.compare.ui
 
+import android.content.ActivityNotFoundException
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -27,12 +31,14 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.ShoppingBag
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -67,6 +73,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -77,10 +84,12 @@ import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
+import dz.souq.compare.data.AI_STUDIO_KEYS_URL
 import dz.souq.compare.model.Product
 import dz.souq.compare.model.Source
 import dz.souq.compare.util.Prices
 import java.io.File
+import kotlinx.coroutines.delay
 
 @Composable
 fun SearchScreen(vm: SearchViewModel = viewModel()) {
@@ -107,6 +116,21 @@ fun SearchScreen(vm: SearchViewModel = viewModel()) {
         takePicture.launch(uri)
     }
 
+    // زر Gemini: يفتح صفحة المفاتيح في Chrome بالحساب المسجَّل فيه.
+    fun connectGemini() {
+        vm.startKeySetup()
+        openInChrome(context, AI_STUDIO_KEYS_URL)
+    }
+
+    // عند عودة المستخدم من Chrome نقرأ الحافظة؛ إن وجدنا مفتاحاً يُحفظ تلقائياً.
+    val windowInfo = LocalWindowInfo.current
+    LaunchedEffect(windowInfo.isWindowFocused, state.awaitingKey) {
+        if (windowInfo.isWindowFocused && state.awaitingKey) {
+            delay(300)
+            vm.onClipboardText(readClipboard(context))
+        }
+    }
+
     LaunchedEffect(state.message) {
         state.message?.let {
             snackbar.showSnackbar(it)
@@ -119,6 +143,9 @@ fun SearchScreen(vm: SearchViewModel = viewModel()) {
             TopAppBar(
                 title = { Text("سوق DZ · قارن الأسعار", fontWeight = FontWeight.Bold) },
                 actions = {
+                    IconButton(onClick = { connectGemini() }) {
+                        Icon(Icons.Outlined.AutoAwesome, contentDescription = "ربط Gemini")
+                    }
                     IconButton(onClick = vm::openSettings) {
                         Icon(Icons.Outlined.Settings, contentDescription = "الإعدادات")
                     }
@@ -133,6 +160,14 @@ fun SearchScreen(vm: SearchViewModel = viewModel()) {
         snackbarHost = { SnackbarHost(snackbar) },
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding)) {
+
+            if (state.awaitingKey) {
+                KeySetupBanner(
+                    verifying = state.verifyingKey,
+                    onOpenAgain = { openInChrome(context, AI_STUDIO_KEYS_URL) },
+                    onCancel = vm::cancelKeySetup,
+                )
+            }
 
             // شريط البحث
             Row(
@@ -249,8 +284,51 @@ fun SearchScreen(vm: SearchViewModel = viewModel()) {
             initialModel = vm.model,
             onSave = vm::saveSettings,
             onDismiss = vm::closeSettings,
-            onOpenLink = { runCatching { uriHandler.openUri("https://aistudio.google.com/apikey") } },
+            onConnect = { connectGemini() },
         )
+    }
+}
+
+/** يفتح الرابط في Chrome (حيث حساب Google مسجَّل)، وإلا في المتصفح الافتراضي. */
+private fun openInChrome(context: Context, url: String) {
+    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    try {
+        context.startActivity(Intent(intent).setPackage("com.android.chrome"))
+    } catch (e: ActivityNotFoundException) {
+        runCatching { context.startActivity(intent) }
+    }
+}
+
+private fun readClipboard(context: Context): String? = runCatching {
+    val cm = context.getSystemService(ClipboardManager::class.java)
+    cm?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)?.toString()
+}.getOrNull()
+
+@Composable
+private fun KeySetupBanner(verifying: Boolean, onOpenAgain: () -> Unit, onCancel: () -> Unit) {
+    Surface(
+        color = MaterialTheme.colorScheme.primaryContainer,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            if (verifying) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.width(10.dp))
+                    Text("جارٍ التحقق من المفتاح وحفظه…", fontWeight = FontWeight.Bold)
+                }
+            } else {
+                Text("ربط Gemini", fontWeight = FontWeight.Bold)
+                Text(
+                    "في صفحة Chrome اضغط «Create API key» ثم انسخ المفتاح وارجع إلى هنا، وسيُحفظ تلقائياً.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                Row {
+                    TextButton(onClick = onOpenAgain) { Text("افتح الصفحة مجدداً") }
+                    TextButton(onClick = onCancel) { Text("إلغاء") }
+                }
+            }
+        }
     }
 }
 
@@ -372,7 +450,7 @@ private fun SettingsDialog(
     initialModel: String,
     onSave: (String, String) -> Unit,
     onDismiss: () -> Unit,
-    onOpenLink: () -> Unit,
+    onConnect: () -> Unit,
 ) {
     var key by rememberSaveable { mutableStateOf(initialKey) }
     var model by rememberSaveable { mutableStateOf(initialModel) }
@@ -386,7 +464,16 @@ private fun SettingsDialog(
                     "مفتاح Gemini مجاني، ويُستعمل للبحث بالصورة والبحث في فيسبوك وإنستغرام وبقية المتاجر.",
                     style = MaterialTheme.typography.bodyMedium,
                 )
-                TextButton(onClick = onOpenLink) { Text("احصل على مفتاح مجاني من Google AI Studio") }
+                Button(onClick = onConnect, modifier = Modifier.fillMaxWidth()) {
+                    Icon(Icons.Outlined.AutoAwesome, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text("ربط Gemini تلقائياً عبر Chrome")
+                }
+                Text(
+                    "أو الصق المفتاح يدوياً:",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
                 OutlinedTextField(
                     value = key,
                     onValueChange = { key = it },

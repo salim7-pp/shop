@@ -4,8 +4,9 @@ import android.app.Application
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import dz.souq.compare.data.GEMINI_KEY
 import dz.souq.compare.data.GeminiClient
-import dz.souq.compare.data.JumiaSource
+import dz.souq.compare.data.isValidGeminiKey
 import dz.souq.compare.data.OuedknissSource
 import dz.souq.compare.data.Prefs
 import dz.souq.compare.model.CHEAPEST_FIRST
@@ -42,6 +43,9 @@ data class UiState(
     val identifying: Boolean = false,
     val message: String? = null,
     val showSettings: Boolean = false,
+    /** فتحنا صفحة المفتاح في Chrome وننتظر أن ينسخ المستخدم المفتاح ويعود. */
+    val awaitingKey: Boolean = false,
+    val verifyingKey: Boolean = false,
 ) {
     val visibleResults: List<Product> get() = results.filter { it.source !in hiddenSources }
     val isLoading: Boolean get() = identifying || sources.values.any { it.loading }
@@ -55,7 +59,6 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
         .readTimeout(90, TimeUnit.SECONDS)
         .callTimeout(120, TimeUnit.SECONDS)
         .build()
-    private val jumia = JumiaSource(http)
     private val ouedkniss = OuedknissSource(http)
 
     private val _state = MutableStateFlow(UiState(showSettings = prefs.apiKey.isBlank()))
@@ -68,9 +71,59 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
     val model: String get() = prefs.model
 
     private fun gemini(): GeminiClient? =
-        prefs.apiKey.takeIf { it.isNotBlank() }?.let { GeminiClient(http, it, prefs.model) }
+        prefs.apiKey.takeIf { it.isNotBlank() }?.let { key ->
+            GeminiClient(http, key, prefs.model) { newModel -> prefs.model = newModel }
+        }
+
+    /** واد كنيس مباشرة أولاً؛ إن فشلت أو لم تُرجع شيئاً نبحث فيها عبر Gemini. */
+    private suspend fun searchOuedkniss(query: String): List<Product> {
+        val direct = runCatching { ouedkniss.search(query) }
+        direct.exceptionOrNull()?.let { if (it is CancellationException) throw it }
+        val items = direct.getOrNull()
+        if (!items.isNullOrEmpty()) return items
+
+        val client = gemini() ?: return direct.getOrThrow()
+        return client.ouedknissSearch(query)
+    }
 
     fun onQueryChange(value: String) = _state.update { it.copy(query = value) }
+
+    /** زر Gemini: نبدأ انتظار المفتاح، والواجهة تفتح صفحة المفاتيح في Chrome. */
+    fun startKeySetup() = _state.update { it.copy(awaitingKey = true, showSettings = false) }
+
+    fun cancelKeySetup() = _state.update { it.copy(awaitingKey = false) }
+
+    /**
+     * تُستدعى عند عودة المستخدم للتطبيق: إن وجدنا مفتاح Gemini في الحافظة
+     * نتحقق منه ونحفظه تلقائياً.
+     */
+    fun onClipboardText(text: String?) {
+        val s = _state.value
+        if (!s.awaitingKey || s.verifyingKey) return
+        val key = GEMINI_KEY.find(text.orEmpty())?.value ?: return
+
+        _state.update { it.copy(verifyingKey = true) }
+        viewModelScope.launch {
+            val valid = isValidGeminiKey(http, key)
+            if (valid) {
+                prefs.apiKey = key
+                _state.update {
+                    it.copy(
+                        verifyingKey = false,
+                        awaitingKey = false,
+                        message = "تم ربط Gemini بنجاح ✅ البحث بالصورة والويب جاهز",
+                    )
+                }
+            } else {
+                _state.update {
+                    it.copy(
+                        verifyingKey = false,
+                        message = "المفتاح المنسوخ لا يعمل. أنشئ مفتاحاً جديداً وانسخه ثم ارجع.",
+                    )
+                }
+            }
+        }
+    }
 
     fun search(text: String = _state.value.query) {
         val query = text.trim()
@@ -89,8 +142,7 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
         }
 
         job = viewModelScope.launch {
-            launch { runSource(id, Source.JUMIA) { jumia.search(query) } }
-            launch { runSource(id, Source.OUEDKNISS) { ouedkniss.search(query) } }
+            launch { runSource(id, Source.OUEDKNISS) { searchOuedkniss(query) } }
             launch {
                 val client = gemini()
                 if (client == null) {
@@ -135,7 +187,10 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** الضغط على مصدر فيه خطأ يعرض نص الخطأ؛ وعلى مصدر سليم يُخفيه أو يُظهره. */
     fun toggleSource(source: Source) = _state.update {
+        val error = it.sources[source]?.error
+        if (error != null) return@update it.copy(message = "${source.label}: $error")
         val hidden = if (source in it.hiddenSources) it.hiddenSources - source else it.hiddenSources + source
         it.copy(hiddenSources = hidden)
     }

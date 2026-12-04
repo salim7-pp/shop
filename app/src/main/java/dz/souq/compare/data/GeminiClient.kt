@@ -16,14 +16,19 @@ import java.io.IOException
 /**
  * عميل Gemini لأمرين:
  *  1) التعرّف على السلعة من صورة وإرجاع عبارة بحث قصيرة.
- *  2) البحث في الويب (Google Search) عن عروض البيع في الجزائر،
- *     بما فيها صفحات فيسبوك وإنستغرام والمتاجر الجزائرية الأخرى.
+ *  2) البحث في الويب (Google Search) عن عروض البيع في الجزائر.
+ *
+ * إن أوقفت Google النموذج المحفوظ، يقرأ العميل اسم النموذج البديل من رسالة الخطأ،
+ * ويعيد المحاولة به، ويحفظه عبر onModelChanged.
  */
 class GeminiClient(
     private val http: OkHttpClient,
     private val apiKey: String,
-    private val model: String,
+    model: String,
+    private val onModelChanged: (String) -> Unit = {},
 ) {
+    @Volatile
+    private var model: String = model
 
     suspend fun identifyProduct(jpeg: ByteArray): String {
         val prompt = """
@@ -51,12 +56,29 @@ class GeminiClient(
         return answer.take(80)
     }
 
-    suspend fun webSearch(query: String): List<Product> {
+    /** عروض من كل الويب الجزائري: متاجر إلكترونية وفيسبوك وإنستغرام. */
+    suspend fun webSearch(query: String): List<Product> = groundedSearch(
+        query = query,
+        where = """
+            Look at Algerian online stores (.dz shops and Algerian e-commerce sites),
+            Algerian Facebook pages and Facebook Marketplace posts, Algerian Instagram shops,
+            and Algerian classifieds sites.
+        """.trimIndent(),
+        source = Source.WEB,
+    )
+
+    /** بديل عند تعطّل واجهة واد كنيس المباشرة: نبحث في ouedkniss.com عبر Google. */
+    suspend fun ouedknissSearch(query: String): List<Product> = groundedSearch(
+        query = query,
+        where = "Search ONLY listings on ouedkniss.com (use site:ouedkniss.com).",
+        source = Source.OUEDKNISS,
+    )
+
+    private suspend fun groundedSearch(query: String, where: String, source: Source): List<Product> {
         val prompt = """
             Use Google Search to find offers currently for sale in ALGERIA for: "$query".
-            Look at Algerian online stores (for example jumia.com.dz, ouedkniss.com and other .dz shops),
-            Algerian Facebook pages and Marketplace posts, and Algerian Instagram shops.
-            Return ONLY a JSON array (no markdown, no text before or after), at most 20 items, each:
+            $where
+            Return ONLY a JSON array (no markdown, no text before or after), at most 30 items, each:
             {"title": string, "price_dzd": number or null, "seller": string, "url": string, "city": string or null}
             Prices must be in Algerian dinars (DA / DZD). Convert "million" (centimes) as 1 million = 10000 DZD.
             Only include offers you actually found, with their real page URL. Never invent offers or prices.
@@ -67,14 +89,14 @@ class GeminiClient(
             .put("tools", JSONArray().put(JSONObject().put("google_search", JSONObject())))
 
         val response = generate(body)
-        val fromJson = parseOffers(textOf(response))
+        val fromJson = parseOffers(textOf(response), source)
         if (fromJson.isNotEmpty()) return fromJson
 
         // احتياط: إن لم يُرجع النموذج JSON صالحاً نعرض الروابط التي وجدها البحث.
-        return groundingLinks(response)
+        return groundingLinks(response, source)
     }
 
-    private fun parseOffers(text: String): List<Product> {
+    private fun parseOffers(text: String, source: Source): List<Product> {
         val start = text.indexOf('[')
         val end = text.lastIndexOf(']')
         if (start < 0 || end <= start) return emptyList()
@@ -88,21 +110,21 @@ class GeminiClient(
                 title = title,
                 price = o.num("price_dzd")?.toLong()?.takeIf { it > 0 },
                 url = url,
-                source = Source.WEB,
+                source = source,
                 seller = o.str("seller"),
                 location = o.str("city"),
             )
         }
     }
 
-    private fun groundingLinks(response: JSONObject): List<Product> {
+    private fun groundingLinks(response: JSONObject, source: Source): List<Product> {
         val chunks = response.optJSONArray("candidates")?.optJSONObject(0)
             ?.optJSONObject("groundingMetadata")?.optJSONArray("groundingChunks")
             ?: return emptyList()
         return (0 until chunks.length()).mapNotNull { i ->
             val web = chunks.optJSONObject(i)?.optJSONObject("web") ?: return@mapNotNull null
             val uri = web.str("uri") ?: return@mapNotNull null
-            Product(title = web.str("title") ?: uri, price = null, url = uri, source = Source.WEB)
+            Product(title = web.str("title") ?: uri, price = null, url = uri, source = source)
         }
     }
 
@@ -112,7 +134,15 @@ class GeminiClient(
         return (0 until parts.length()).joinToString("") { parts.optJSONObject(it)?.str("text").orEmpty() }
     }
 
-    private suspend fun generate(body: JSONObject): JSONObject = withContext(Dispatchers.IO) {
+    private suspend fun generate(body: JSONObject): JSONObject = try {
+        post(body)
+    } catch (e: ModelRetiredException) {
+        model = e.replacement
+        onModelChanged(e.replacement)
+        post(body)
+    }
+
+    private suspend fun post(body: JSONObject): JSONObject = withContext(Dispatchers.IO) {
         val request = Request.Builder()
             .url("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent")
             .header("x-goog-api-key", apiKey)
@@ -124,10 +154,22 @@ class GeminiClient(
             if (!response.isSuccessful) {
                 val message = runCatching {
                     JSONObject(text).getJSONObject("error").getString("message")
-                }.getOrNull()
-                throw IOException("Gemini ${response.code}: ${message ?: text.take(200)}")
+                }.getOrNull() ?: text.take(200)
+
+                if (response.code == 404) {
+                    REPLACEMENT.find(message)?.groupValues?.get(1)?.trimEnd('.')
+                        ?.takeIf { it.isNotEmpty() && it != model }
+                        ?.let { throw ModelRetiredException(it) }
+                }
+                throw IOException("Gemini ${response.code}: $message")
             }
             JSONObject(text)
         }
+    }
+
+    private class ModelRetiredException(val replacement: String) : IOException("model retired")
+
+    private companion object {
+        val REPLACEMENT = Regex("""use models/([A-Za-z0-9.\-]+)""")
     }
 }
