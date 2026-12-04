@@ -5,8 +5,19 @@ import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 
-/** شكل مفاتيح Google API: تبدأ بـ AIza وطولها 39 حرفاً. */
+/** شكل مفاتيح Google API الكلاسيكي: يبدأ بـ AIza وطوله 39 حرفاً. */
 val GEMINI_KEY = Regex("""AIza[0-9A-Za-z_\-]{35}""")
+
+/** أي "كلمة" واحدة طويلة تشبه مفتاحاً، تحسّباً لتغيير Google شكل المفاتيح. */
+private val KEY_LIKE = Regex("""^[A-Za-z0-9_\-.]{30,120}$""")
+
+/** يستخرج مفتاحاً محتملاً من نص الحافظة، أو null. التحقق الفعلي يتم بطلب للخادم. */
+fun extractKeyCandidate(text: String?): String? {
+    if (text.isNullOrBlank()) return null
+    GEMINI_KEY.find(text)?.let { return it.value }
+    val trimmed = text.trim().trim('"', '\'')
+    return trimmed.takeIf { KEY_LIKE.matches(it) }
+}
 
 /** يتحقق من أن المفتاح يعمل بطلب قائمة النماذج (لا يستهلك أي حصة). */
 suspend fun isValidGeminiKey(http: OkHttpClient, key: String): Boolean = withContext(Dispatchers.IO) {

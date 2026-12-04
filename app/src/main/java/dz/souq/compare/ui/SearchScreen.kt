@@ -32,8 +32,10 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.PhotoCamera
+import androidx.compose.material.icons.outlined.Public
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.ShoppingBag
@@ -49,6 +51,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedIconButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -76,6 +79,7 @@ import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -85,6 +89,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
 import dz.souq.compare.data.AI_STUDIO_KEYS_URL
+import dz.souq.compare.data.extractKeyCandidate
 import dz.souq.compare.model.Product
 import dz.souq.compare.model.Source
 import dz.souq.compare.util.Prices
@@ -126,8 +131,15 @@ fun SearchScreen(vm: SearchViewModel = viewModel()) {
     val windowInfo = LocalWindowInfo.current
     LaunchedEffect(windowInfo.isWindowFocused, state.awaitingKey) {
         if (windowInfo.isWindowFocused && state.awaitingKey) {
-            delay(300)
-            vm.onClipboardText(readClipboard(context))
+            // بعض الهواتف لا تسمح بقراءة الحافظة فور العودة، فنحاول عدة مرات.
+            repeat(5) {
+                delay(400)
+                val text = readClipboard(context)
+                if (text != null && extractKeyCandidate(text) != null) {
+                    vm.onClipboardText(text)
+                    return@LaunchedEffect
+                }
+            }
         }
     }
 
@@ -164,6 +176,7 @@ fun SearchScreen(vm: SearchViewModel = viewModel()) {
             if (state.awaitingKey) {
                 KeySetupBanner(
                     verifying = state.verifyingKey,
+                    onPaste = { vm.onClipboardText(readClipboard(context), manual = true) },
                     onOpenAgain = { openInChrome(context, AI_STUDIO_KEYS_URL) },
                     onCancel = vm::cancelKeySetup,
                 )
@@ -206,12 +219,21 @@ fun SearchScreen(vm: SearchViewModel = viewModel()) {
                 }) {
                     Icon(Icons.Outlined.PhotoLibrary, contentDescription = "اختر صورة")
                 }
-                Text(
-                    "أو صوّر السلعة ونتعرّف عليها",
+                Spacer(Modifier.weight(1f))
+                val foreignLoading = state.sources[Source.FOREIGN]?.loading == true
+                OutlinedButton(
+                    onClick = { focus.clearFocus(); vm.searchForeign() },
+                    enabled = !foreignLoading,
                     modifier = Modifier.align(Alignment.CenterVertically),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                ) {
+                    if (foreignLoading) {
+                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                    } else {
+                        Icon(Icons.Outlined.Public, contentDescription = null, Modifier.size(18.dp))
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    Text("مصادر أجنبية")
+                }
             }
 
             if (state.isLoading) {
@@ -233,7 +255,7 @@ fun SearchScreen(vm: SearchViewModel = viewModel()) {
                     contentPadding = PaddingValues(horizontal = 12.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    items(Source.entries.toList()) { source ->
+                    items(Source.entries.filter { it in state.sources }) { source ->
                         SourceChip(
                             source = source,
                             status = state.sources[source] ?: SourceStatus(),
@@ -282,6 +304,7 @@ fun SearchScreen(vm: SearchViewModel = viewModel()) {
         SettingsDialog(
             initialKey = vm.apiKey,
             initialModel = vm.model,
+            initialUsdRate = vm.usdRateText,
             onSave = vm::saveSettings,
             onDismiss = vm::closeSettings,
             onConnect = { connectGemini() },
@@ -305,7 +328,12 @@ private fun readClipboard(context: Context): String? = runCatching {
 }.getOrNull()
 
 @Composable
-private fun KeySetupBanner(verifying: Boolean, onOpenAgain: () -> Unit, onCancel: () -> Unit) {
+private fun KeySetupBanner(
+    verifying: Boolean,
+    onPaste: () -> Unit,
+    onOpenAgain: () -> Unit,
+    onCancel: () -> Unit,
+) {
     Surface(
         color = MaterialTheme.colorScheme.primaryContainer,
         modifier = Modifier.fillMaxWidth(),
@@ -320,9 +348,15 @@ private fun KeySetupBanner(verifying: Boolean, onOpenAgain: () -> Unit, onCancel
             } else {
                 Text("ربط Gemini", fontWeight = FontWeight.Bold)
                 Text(
-                    "في صفحة Chrome اضغط «Create API key» ثم انسخ المفتاح وارجع إلى هنا، وسيُحفظ تلقائياً.",
+                    "في صفحة Chrome اضغط «Create API key» ثم انسخ المفتاح وارجع إلى هنا. " +
+                        "إن لم يُحفظ تلقائياً اضغط «لصق المفتاح».",
                     style = MaterialTheme.typography.bodyMedium,
                 )
+                Button(onClick = onPaste, modifier = Modifier.fillMaxWidth()) {
+                    Icon(Icons.Outlined.ContentPaste, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text("لصق المفتاح")
+                }
                 Row {
                     TextButton(onClick = onOpenAgain) { Text("افتح الصفحة مجدداً") }
                     TextButton(onClick = onCancel) { Text("إلغاء") }
@@ -408,7 +442,8 @@ private fun ProductCard(product: Product, isCheapest: Boolean, onOpen: () -> Uni
                 )
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    Prices.format(product.price),
+                    (if (product.originalPrice != null && product.price != null) "≈ " else "") +
+                        Prices.format(product.price),
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold,
                     color = if (product.price != null) MaterialTheme.colorScheme.primary
@@ -416,6 +451,7 @@ private fun ProductCard(product: Product, isCheapest: Boolean, onOpen: () -> Uni
                 )
                 Spacer(Modifier.height(4.dp))
                 val details = listOfNotNull(
+                    product.originalPrice?.let { "السعر الأصلي $it" },
                     product.source.label,
                     product.seller?.takeIf { it != "Jumia" && it != "Ouedkniss" },
                     product.location,
@@ -448,12 +484,14 @@ private fun EmptyHint(text: String) {
 private fun SettingsDialog(
     initialKey: String,
     initialModel: String,
-    onSave: (String, String) -> Unit,
+    initialUsdRate: String,
+    onSave: (String, String, String) -> Unit,
     onDismiss: () -> Unit,
     onConnect: () -> Unit,
 ) {
     var key by rememberSaveable { mutableStateOf(initialKey) }
     var model by rememberSaveable { mutableStateOf(initialModel) }
+    var usdRate by rememberSaveable { mutableStateOf(initialUsdRate) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -489,9 +527,19 @@ private fun SettingsDialog(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
+                OutlinedTextField(
+                    value = usdRate,
+                    onValueChange = { usdRate = it },
+                    label = { Text("سعر الدولار بالدينار (اختياري)") },
+                    placeholder = { Text("فارغ = السعر الرسمي") },
+                    supportingText = { Text("ضع سعر السوق الموازية إن كنت تدفع به للمواقع الأجنبية") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    modifier = Modifier.fillMaxWidth(),
+                )
             }
         },
-        confirmButton = { TextButton(onClick = { onSave(key, model) }) { Text("حفظ") } },
+        confirmButton = { TextButton(onClick = { onSave(key, model, usdRate) }) { Text("حفظ") } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("لاحقاً") } },
     )
 }
