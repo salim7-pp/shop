@@ -3,6 +3,7 @@
 package dz.souq.compare.ui
 
 import android.content.ActivityNotFoundException
+import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
@@ -20,13 +21,17 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -280,7 +285,7 @@ fun SearchScreen(vm: SearchViewModel = viewModel()) {
                 state.searchedQuery == null && !state.identifying -> EmptyHint(
                     "اكتب اسم السلعة أو صوّرها، وسنعرض لك كل عروض البيع في الجزائر من الأرخص إلى الأغلى.",
                 )
-                visible.isEmpty() && !state.isLoading -> EmptyHint("لا توجد نتائج. جرّب اسماً أقصر أو بالفرنسية.")
+                visible.isEmpty() && !state.isLoading -> EmptyHint("لا توجد نتائج. جرّب اسماً أقصر، أو اضغط على اسم أي مصدر لرؤية تفاصيل البحث.")
                 else -> {
                     val cheapestUrl = visible.firstOrNull { it.price != null }?.url
                     LazyColumn(
@@ -298,6 +303,28 @@ fun SearchScreen(vm: SearchViewModel = viewModel()) {
                 }
             }
         }
+    }
+
+    state.diagnostics?.let { text ->
+        AlertDialog(
+            onDismissRequest = vm::closeDiagnostics,
+            title = { Text("تفاصيل البحث") },
+            text = {
+                Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
+                    SelectionContainer {
+                        Text(text, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val cm = context.getSystemService(ClipboardManager::class.java)
+                    cm?.setPrimaryClip(ClipData.newPlainText("تفاصيل البحث", text))
+                    vm.closeDiagnostics()
+                }) { Text("نسخ") }
+            },
+            dismissButton = { TextButton(onClick = vm::closeDiagnostics) { Text("إغلاق") } },
+        )
     }
 
     if (state.showSettings) {

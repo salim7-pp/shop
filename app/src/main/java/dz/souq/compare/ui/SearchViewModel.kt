@@ -4,6 +4,7 @@ import android.app.Application
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import dz.souq.compare.data.BrowserLog
 import dz.souq.compare.data.ExchangeRates
 import dz.souq.compare.data.GeminiClient
 import dz.souq.compare.data.HiddenBrowser
@@ -57,6 +58,8 @@ data class UiState(
     /** فتحنا صفحة المفتاح في Chrome وننتظر أن ينسخ المستخدم المفتاح ويعود. */
     val awaitingKey: Boolean = false,
     val verifyingKey: Boolean = false,
+    /** نص «تفاصيل البحث»: ماذا رأت كل صفحة مخفية. */
+    val diagnostics: String? = null,
 ) {
     val visibleResults: List<Product> get() = results.filter { it.source !in hiddenSources }
     val isLoading: Boolean get() = identifying || sources.values.any { it.loading }
@@ -187,8 +190,8 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
 
     /** واد كنيس: الواجهة المباشرة ← صفحة الموقع في المتصفح المخفي ← Bing داخل الموقع. */
     private suspend fun searchOuedkniss(query: String): List<Product> {
-        attempt { ouedkniss.search(query) }?.takeIf { it.isNotEmpty() }?.let { return it }
-        attempt { ouedknissWeb.search(query) }?.takeIf { it.isNotEmpty() }?.let { return it }
+        attempt("واجهة واد كنيس") { ouedkniss.search(query) }?.takeIf { it.isNotEmpty() }?.let { return it }
+        attempt("صفحة واد كنيس") { ouedknissWeb.search(query) }?.takeIf { it.isNotEmpty() }?.let { return it }
         val hits = webSearch.search("$query site:ouedkniss.com")
         return toLocalProducts(query, hits, Source.OUEDKNISS)
     }
@@ -234,7 +237,7 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
 
     /** يشغّل عدة عمليات بحث في نفس الوقت ويجمع النتائج. */
     private suspend fun searchAll(queries: List<String>): List<SearchHit> = coroutineScope {
-        queries.map { q -> async { attempt { webSearch.search(q) }.orEmpty() } }
+        queries.map { q -> async { attempt("بحث «$q»") { webSearch.search(q) }.orEmpty() } }
             .awaitAll()
             .flatten()
             .distinctBy { it.url }
@@ -321,10 +324,16 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
 
     // ───────────── الواجهة والإعدادات ─────────────
 
-    /** الضغط على مصدر فيه خطأ يعرض نص الخطأ؛ وعلى مصدر سليم يُخفيه أو يُظهره. */
+    /**
+     * الضغط على مصدر فيه خطأ أو بلا نتائج يعرض «تفاصيل البحث»؛
+     * وعلى مصدر فيه نتائج يُخفيه أو يُظهره.
+     */
     fun toggleSource(source: Source) = _state.update {
-        val error = it.sources[source]?.error
-        if (error != null) return@update it.copy(message = "${source.label}: $error")
+        val status = it.sources[source]
+        if (status != null && !status.loading && (status.error != null || status.count == 0)) {
+            val head = status.error?.let { e -> "${source.label}: $e\n\n" }.orEmpty()
+            return@update it.copy(diagnostics = head + BrowserLog.text())
+        }
         val hidden = if (source in it.hiddenSources) it.hiddenSources - source else it.hiddenSources + source
         it.copy(hiddenSources = hidden)
     }
@@ -332,6 +341,8 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
     fun openSettings() = _state.update { it.copy(showSettings = true) }
     fun closeSettings() = _state.update { it.copy(showSettings = false) }
     fun dismissMessage() = _state.update { it.copy(message = null) }
+    fun showDiagnostics() = _state.update { it.copy(diagnostics = BrowserLog.text()) }
+    fun closeDiagnostics() = _state.update { it.copy(diagnostics = null) }
 
     fun saveSettings(key: String, model: String, usdRate: String) {
         prefs.apiKey = key
@@ -345,11 +356,14 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
     // ───────────── أدوات داخلية ─────────────
 
     /** ينفّذ block ويُرجع null عند أي خطأ (ما عدا الإلغاء). */
-    private suspend fun <T> attempt(block: suspend () -> T): T? = try {
-        block()
+    private suspend fun <T> attempt(name: String, block: suspend () -> T): T? = try {
+        val result = block()
+        if (result is List<*> && result.isEmpty()) BrowserLog.add("ℹ️ $name: 0 نتيجة")
+        result
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
+        BrowserLog.add("❌ $name: ${friendly(e)}")
         null
     }
 
